@@ -922,7 +922,7 @@ namespace HangingHammock
                 Vector3 e = EndLocal(sign);
                 Vector3 bottom = transform.TransformPoint(pivotL + S * (e - pivotL));
                 Vector3 top = transform.TransformPoint(topL[i]);
-                ropes[i].Set(top, transform.TransformDirection(topN[i]), bottom, sideW, hookAxisW);
+                ropes[i].Set(top, transform.TransformDirection(topN[i]), bottom, transform.TransformPoint(e), sideW, hookAxisW);
             }
         }
 
@@ -1092,7 +1092,8 @@ namespace HangingHammock
                 Vector3 pPhys = previewFree ? previewFreeA[i] : AnchorW(m, i, probeUp, previewBeam.pole, previewPostA, previewPostB, out nPhys);
                 Vector3 top = ToItem(pPhys);
                 Vector3 nItem = (ToItem(pPhys + nPhys) - top).normalized;
-                ropes[i].Set(top, nItem, transform.TransformPoint(e), sideW, sideW);
+                Vector3 restEnd = transform.TransformPoint(e);
+                ropes[i].Set(top, nItem, restEnd, restEnd, sideW, sideW);
             }
         }
 
@@ -1211,7 +1212,14 @@ namespace HangingHammock
         // ????????? Полная интеграция с Virtual Crew (без виляния ног!) ?????????
         public static class VirtualCrewPatch
         {
+            private const string VirtualCrewAssemblyName = "SailwindVirtualCrew";
+
             private static bool isPatched;
+            // set once the patch has been tried, so a failed patch is not retried every frame
+            private static bool patchAttempted;
+            // set after the one-time scan of loaded assemblies; later loads come via AssemblyLoad
+            private static bool scanned;
+            private static volatile Assembly vcAssembly;
             private static readonly List<HammockHanger> HungHammocks = new List<HammockHanger>();
 
             private static FieldInfo contextField;
@@ -1232,24 +1240,66 @@ namespace HangingHammock
                 if (h != null) HungHammocks.Remove(h);
             }
 
-            public static void TryPatch()
+            private static bool IsVirtualCrew(Assembly a)
             {
-                if (isPatched) return;
+                try
+                {
+                    return a != null && string.Equals(a.GetName().Name, VirtualCrewAssemblyName, StringComparison.OrdinalIgnoreCase);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            // Fires on the loading thread: only remember the assembly, the patch itself runs from TryPatch on the main thread
+            private static void OnAssemblyLoad(object sender, AssemblyLoadEventArgs args)
+            {
+                if (vcAssembly == null && IsVirtualCrew(args.LoadedAssembly)) vcAssembly = args.LoadedAssembly;
+            }
+
+            public static void TryPatch()            {
+                // Called from every hammock's Update(): the common path must be just two bool checks.
+                if (isPatched || patchAttempted) return;
+
+                if (!scanned)
+                {
+                    scanned = true;
+                    try
+                    {
+                        // subscribe first so an assembly loaded during the scan is not missed
+                        AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoad;
+                        foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+                        {
+                            if (IsVirtualCrew(a))
+                            {
+                                vcAssembly = a;
+                                break;
+                            }
+                        }
+
+                        // once per game: the scan never repeats
+                        if (vcAssembly == null) Plugin.Log?.LogInfo("Virtual Crew not loaded: its compatibility turns on if it loads later");
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                Assembly vcAsm = vcAssembly;
+                if (vcAsm == null) return;
+
+                patchAttempted = true;
+                try
+                {
+                    AppDomain.CurrentDomain.AssemblyLoad -= OnAssemblyLoad;
+                }
+                catch
+                {
+                }
 
                 try
                 {
-                    Assembly vcAsm = null;
-                    foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
-                    {
-                        if (string.Equals(a.GetName().Name, "SailwindVirtualCrew", StringComparison.OrdinalIgnoreCase))
-                        {
-                            vcAsm = a;
-                            break;
-                        }
-                    }
-
-                    if (vcAsm == null) return;
-
                     var harmony = new Harmony("HangingHammock.VirtualCrewIntegration");
 
                     // 1. Защита от выкидывания из кровати
